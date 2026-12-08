@@ -6,7 +6,8 @@ local M = {}
 math.randomseed(os.time())
 
 local LOG_PATH = os.getenv("HOME") .. "/.giphy-hammerspoon.log"
-local KEYCHAIN_SERVICE = "giphy-hammerspoon"
+local KEYCHAIN_SERVICE_GIPHY = "giphy-hammerspoon"
+local KEYCHAIN_SERVICE_KLIPY = "klipy-hammerspoon"
 local KEYCHAIN_ACCOUNT = os.getenv("USER")
 local RESULT_LIMIT = 25
 local POOL_SIZE = 50
@@ -18,13 +19,34 @@ local SETTINGS_KEY_CONSOLE_LOG = "giphy.consoleLogging"
 local SETTINGS_KEY_HOTKEY = "giphy.hotkey"
 local SETTINGS_KEY_DEFAULT_VIEW = "giphy.defaultView"
 local SETTINGS_KEY_NSFW = "giphy.allowNsfw"
+local SETTINGS_KEY_PROVIDER = "giphy.provider"
 local DEFAULT_HOTKEY = { mods = { "cmd", "shift" }, key = "g" }
 -- Giphy "rating" filter: "r" is the most permissive rating Giphy exposes.
 local RATING_NSFW = "r"
 local RATING_SFW = "g"
 
-local cachedApiKey = nil
+local cachedApiKeys = { giphy = nil, klipy = nil }
 local currentSessionStart = nil
+
+local function normalizeProvider(provider)
+    if provider == "klipy" then return "klipy" end
+    return "giphy"
+end
+
+local function getProvider()
+    return normalizeProvider(hs.settings.get(SETTINGS_KEY_PROVIDER))
+end
+
+local function getKeychainService(provider)
+    if normalizeProvider(provider) == "klipy" then
+        return KEYCHAIN_SERVICE_KLIPY
+    end
+    return KEYCHAIN_SERVICE_GIPHY
+end
+
+local function getProviderLabel(provider)
+    return normalizeProvider(provider) == "klipy" and "Klipy" or "Giphy"
+end
 
 local function isConsoleLogging()
     return hs.settings.get(SETTINGS_KEY_CONSOLE_LOG) == true
@@ -119,15 +141,24 @@ local function logTiming(label, durationMs, details)
     log(string.format("[TIMING] %-32s : %8s%s", label, formatDuration(durationMs), extra))
 end
 
-local function getApiKey(forceReload)
-    if cachedApiKey and not forceReload then
-        return cachedApiKey, 0, true
+local function getApiKey(providerOrForce, forceReload)
+    local provider
+    if type(providerOrForce) == "boolean" then
+        forceReload = providerOrForce
+        provider = getProvider()
+    else
+        provider = normalizeProvider(providerOrForce or getProvider())
     end
 
+    if cachedApiKeys[provider] and not forceReload then
+        return cachedApiKeys[provider], 0, true
+    end
+
+    local service = getKeychainService(provider)
     local tStart = hs.timer.absoluteTime()
     local cmd = string.format(
         "security find-generic-password -a '%s' -s '%s' -w 2>/dev/null",
-        KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE
+        KEYCHAIN_ACCOUNT, service
     )
     local out, ok = hs.execute(cmd)
     local durationMs = (hs.timer.absoluteTime() - tStart) / 1000000.0
@@ -136,23 +167,33 @@ local function getApiKey(forceReload)
     end
     local key = out:gsub("%s+$", "")
     if key ~= "" then
-        cachedApiKey = key
+        cachedApiKeys[provider] = key
         return key, durationMs, false
     end
     return nil, durationMs, false
 end
 
-local function setApiKey(newKey)
+local function setApiKey(providerOrKey, maybeNewKey)
+    local provider, newKey
+    if maybeNewKey == nil then
+        provider = getProvider()
+        newKey = providerOrKey
+    else
+        provider = normalizeProvider(providerOrKey)
+        newKey = maybeNewKey
+    end
+
+    local service = getKeychainService(provider)
     local tStart = hs.timer.absoluteTime()
     local safeKey = newKey:gsub("'", "'\\''")
     local cmd = string.format(
         "security add-generic-password -a '%s' -s '%s' -w '%s' -U",
-        KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, safeKey
+        KEYCHAIN_ACCOUNT, service, safeKey
     )
     local out, ok = hs.execute(cmd)
     local durationMs = (hs.timer.absoluteTime() - tStart) / 1000000.0
     if ok then
-        cachedApiKey = newKey
+        cachedApiKeys[provider] = newKey
     end
     return ok, durationMs
 end
@@ -246,26 +287,38 @@ local function closePreview()
     end
 end
 
-local function pickPreview(images)
-    local keys = { "fixed_height", "downsized", "downsized_medium", "downsized_large", "original" }
+local function pickFromMap(map, keys)
+    if not map then return nil end
     for _, k in ipairs(keys) do
-        local img = images[k]
-        if img and img.url and img.url ~= "" then
-            return img.url
+        local entry = map[k]
+        if entry and entry.url and entry.url ~= "" then
+            return entry.url
         end
     end
     return nil
 end
 
+local function pickPreview(images)
+    return pickFromMap(images, { "fixed_height", "downsized", "downsized_medium", "downsized_large", "original" })
+end
+
 local function pickLarge(images)
-    local keys = { "downsized_large", "downsized_medium", "original", "downsized", "fixed_height" }
-    for _, k in ipairs(keys) do
-        local img = images[k]
-        if img and img.url and img.url ~= "" then
-            return img.url
-        end
+    return pickFromMap(images, { "downsized_large", "downsized_medium", "original", "downsized", "fixed_height" })
+end
+
+local function pickKlipyPreview(formats)
+    return pickFromMap(formats, { "tinygif", "mediumgif", "gif", "nanogif" })
+end
+
+local function pickKlipyLarge(formats)
+    return pickFromMap(formats, { "gif", "mediumgif", "tinygif" })
+end
+
+local function shuffleList(list)
+    for i = #list, 2, -1 do
+        local j = math.random(i)
+        list[i], list[j] = list[j], list[i]
     end
-    return nil
 end
 
 --- Copie un GIF anime complet dans le presse-papier macOS (toutes les frames).
@@ -415,25 +468,47 @@ local function filterDiverseGifs(data, targetLimit, maxPerAuthor)
     return results, #candidates
 end
 
-local function fetchGifs(query, apiKey, offset, isShuffle, callback)
-    if type(isShuffle) == "function" then
-        callback = isShuffle
-        isShuffle = false
-    elseif type(offset) == "function" then
-        callback = offset
-        offset = 0
-        isShuffle = false
+local function buildRateLimitError(providerLabel, headers, httpDurationMs)
+    local retryAfterRaw = getHeader(headers, "retry-after")
+    local retrySeconds = tonumber(retryAfterRaw)
+    log(string.format("[ERROR] %s API rate limit exceeded (429, Retry-After: %s) after %s", providerLabel, tostring(retryAfterRaw), formatDuration(httpDurationMs)))
+
+    local nowTable = os.date("*t")
+    local minutesUntilNextHour = 60 - (nowTable.min or 0)
+    local nextHourTime = string.format("%02d:00", ((nowTable.hour or 0) + 1) % 24)
+
+    local meta = {
+        totalCount = 0,
+        nextOffset = 0,
+        nextCursor = "",
+        hasMore = false,
+        count = 0,
+        isRateLimit = true,
+        statusCode = 429,
+        provider = providerLabel,
+        retryAfter = retryAfterRaw or "0",
+        retrySeconds = retrySeconds,
+        minutesUntilNextHour = minutesUntilNextHour,
+        nextHourTime = nextHourTime
+    }
+
+    local errMsg = string.format("Limite de requêtes %s atteinte (429)", providerLabel)
+    if retrySeconds and retrySeconds > 0 then
+        errMsg = string.format("Limite de requêtes %s atteinte (429). Réessayez dans %ds (Retry-After: %ds).", providerLabel, retrySeconds, retrySeconds)
+    elseif retryAfterRaw and retryAfterRaw ~= "" then
+        errMsg = string.format("Limite de requêtes %s atteinte (429 - Retry-After: %ss). Réinitialisation à %s (~%d min).", providerLabel, retryAfterRaw, nextHourTime, minutesUntilNextHour)
+    else
+        errMsg = string.format("Limite de requêtes %s atteinte (429). Réinitialisation à %s (~%d min).", providerLabel, nextHourTime, minutesUntilNextHour)
     end
+
+    return errMsg, meta
+end
+
+local function fetchGiphy(queryTrimmed, apiKey, offset, isShuffle, callback)
     -- Values coming from the JS bridge are Lua floats (50 -> 50.0). Giphy rejects
     -- "offset=50.0" silently and falls back to offset 0, so force an integer.
     offset = math.floor(tonumber(offset) or 0)
     local isInitial = (offset == 0)
-
-    local queryTrimmed = query and query:gsub("^%s+", ""):gsub("%s+$", "") or ""
-    if queryTrimmed == "" then
-        callback({}, nil, { totalCount = 0, nextOffset = 0, hasMore = false, count = 0 })
-        return
-    end
 
     local tFetchStart = hs.timer.absoluteTime()
     local effectiveOffset = offset
@@ -512,7 +587,7 @@ local function fetchGifs(query, apiKey, offset, isShuffle, callback)
             if #data == 0 and isInitial and isShuffle and effectiveOffset > 0 then
                 log(string.format("Shuffle offset %d returned 0 items, retrying with offset 0...", effectiveOffset))
                 local tRetryStart = hs.timer.absoluteTime()
-                hs.http.asyncGet(baseUrl .. "&offset=0", nil, function(status2, body2, headers2)
+                hs.http.asyncGet(baseUrl .. "&offset=0", nil, function(status2, body2)
                     local retryHttpDurationMs = (hs.timer.absoluteTime() - tRetryStart) / 1000000.0
                     local retryBytes = body2 and #body2 or 0
                     logTiming("Retry HTTP response (offset 0)", retryHttpDurationMs, string.format("status %d, %s", status2, formatBytes(retryBytes)))
@@ -526,41 +601,145 @@ local function fetchGifs(query, apiKey, offset, isShuffle, callback)
             end
             parseAndCallback(body, httpDurationMs)
         elseif status == 429 then
-            local retryAfterRaw = getHeader(headers, "retry-after")
-            local retrySeconds = tonumber(retryAfterRaw)
-            log(string.format("[ERROR] Giphy API rate limit exceeded (429, Retry-After: %s) after %s", tostring(retryAfterRaw), formatDuration(httpDurationMs)))
-
-            local nowTable = os.date("*t")
-            local minutesUntilNextHour = 60 - (nowTable.min or 0)
-            local nextHourTime = string.format("%02d:00", ((nowTable.hour or 0) + 1) % 24)
-
-            local meta = {
-                totalCount = 0,
-                nextOffset = 0,
-                hasMore = false,
-                count = 0,
-                isRateLimit = true,
-                statusCode = 429,
-                retryAfter = retryAfterRaw or "0",
-                retrySeconds = retrySeconds,
-                minutesUntilNextHour = minutesUntilNextHour,
-                nextHourTime = nextHourTime
-            }
-
-            local errMsg = "Limite de requêtes Giphy atteinte (429)"
-            if retrySeconds and retrySeconds > 0 then
-                errMsg = string.format("Limite de requêtes Giphy atteinte (429). Réessayez dans %ds (Retry-After: %ds).", retrySeconds, retrySeconds)
-            elseif retryAfterRaw and retryAfterRaw ~= "" then
-                errMsg = string.format("Limite de requêtes Giphy atteinte (429 - Retry-After: %ss). Réinitialisation à %s (~%d min).", retryAfterRaw, nextHourTime, minutesUntilNextHour)
-            else
-                errMsg = string.format("Limite de requêtes Giphy atteinte (429). Réinitialisation à %s (~%d min).", nextHourTime, minutesUntilNextHour)
-            end
-
+            local errMsg, meta = buildRateLimitError("Giphy", headers, httpDurationMs)
             callback(nil, errMsg, meta)
         else
             callback(nil, "Erreur Giphy (HTTP " .. tostring(status) .. ")", { totalCount = 0, nextOffset = 0, hasMore = false, count = 0 })
         end
     end)
+end
+
+local function fetchKlipy(queryTrimmed, apiKey, cursor, isShuffle, callback)
+    local cursorStr = (cursor ~= nil and cursor ~= "" and cursor ~= 0 and cursor ~= "0") and tostring(cursor) or ""
+    local isInitial = (cursorStr == "")
+    local tFetchStart = hs.timer.absoluteTime()
+    local contentFilter = isNsfwAllowed() and "off" or "high"
+
+    local url = "https://api.klipy.com/v2/search?key=" .. hs.http.encodeForQuery(apiKey)
+        .. "&q=" .. hs.http.encodeForQuery(queryTrimmed)
+        .. "&limit=" .. POOL_SIZE
+        .. "&contentfilter=" .. contentFilter
+        .. "&media_filter=gif,tinygif,mediumgif"
+    if not isInitial then
+        url = url .. "&pos=" .. hs.http.encodeForQuery(cursorStr)
+    end
+
+    log(string.format("Klipy API request dispatch: pos=%s, limit=%d, contentfilter=%s, shuffle=%s", isInitial and "initial" or cursorStr, POOL_SIZE, contentFilter, tostring(isShuffle)))
+
+    local tHttpStart = hs.timer.absoluteTime()
+    hs.http.asyncGet(url, nil, function(status, body, headers)
+        local httpDurationMs = (hs.timer.absoluteTime() - tHttpStart) / 1000000.0
+        local bodyBytes = body and #body or 0
+        logTiming("Klipy API HTTP response", httpDurationMs, string.format("status %d, %s", status, formatBytes(bodyBytes)))
+
+        if status == 401 or status == 403 then
+            log(string.format("[ERROR] Klipy API key rejected (%d) after %s", status, formatDuration(httpDurationMs)))
+            callback(nil, "Clé Klipy invalide (" .. tostring(status) .. ")", { totalCount = 0, nextOffset = 0, nextCursor = "", hasMore = false, count = 0 })
+            return
+        elseif status == 429 then
+            local errMsg, meta = buildRateLimitError("Klipy", headers, httpDurationMs)
+            callback(nil, errMsg, meta)
+            return
+        elseif status ~= 200 then
+            callback(nil, "Erreur Klipy (HTTP " .. tostring(status) .. ")", { totalCount = 0, nextOffset = 0, nextCursor = "", hasMore = false, count = 0 })
+            return
+        end
+
+        local tParseStart = hs.timer.absoluteTime()
+        local ok, decoded = pcall(hs.json.decode, body)
+        if not ok or not decoded then
+            log(string.format("[ERROR] Klipy JSON decode failed after %s", formatDuration(httpDurationMs)))
+            callback(nil, "Réponse Klipy invalide", { totalCount = 0, nextOffset = 0, nextCursor = "", hasMore = false, count = 0 })
+            return
+        end
+
+        local rawItems = decoded.results or {}
+        local nextCursor = (decoded.next ~= nil and tostring(decoded.next) or "")
+        local hasMore = (nextCursor ~= "" and nextCursor ~= "0")
+
+        if #rawItems == 0 then
+            local totalMs = (hs.timer.absoluteTime() - tFetchStart) / 1000000.0
+            logTiming("Klipy returned 0 results", totalMs, "query: '" .. queryTrimmed .. "'")
+            local meta = { totalCount = 0, nextOffset = 0, nextCursor = "", hasMore = false, count = 0 }
+            callback({}, isInitial and ("Aucun résultat pour « " .. queryTrimmed .. " »") or nil, meta)
+            return
+        end
+
+        local candidates = {}
+        for _, item in ipairs(rawItems) do
+            local formats = item.media_formats or {}
+            local preview = pickKlipyPreview(formats)
+            local large = pickKlipyLarge(formats)
+            local id = item.id and tostring(item.id) or ""
+            if preview and id ~= "" then
+                local pageUrl = (item.itemurl and item.itemurl ~= "" and item.itemurl)
+                    or (item.url and item.url ~= "" and item.url)
+                    or large or preview
+                table.insert(candidates, {
+                    id = id,
+                    previewUrl = preview,
+                    largeUrl = large or preview,
+                    shortUrl = pageUrl,
+                    pageUrl = pageUrl,
+                    title = item.content_description or item.title or "",
+                    username = "",
+                })
+            end
+        end
+
+        if isInitial and isShuffle and #candidates > 1 then
+            shuffleList(candidates)
+        end
+
+        local results = {}
+        for i = 1, math.min(#candidates, RESULT_LIMIT) do
+            table.insert(results, candidates[i])
+        end
+
+        local parseDurationMs = (hs.timer.absoluteTime() - tParseStart) / 1000000.0
+        local totalFetchMs = (hs.timer.absoluteTime() - tFetchStart) / 1000000.0
+        logTiming("Klipy JSON parsed", parseDurationMs, string.format("%d raw -> %d candidates -> %d results (hasMore: %s)", #rawItems, #candidates, #results, tostring(hasMore)))
+        logTiming("Total Klipy API fetch duration", totalFetchMs, string.format("HTTP: %s", formatDuration(httpDurationMs)))
+
+        callback(results, nil, {
+            totalCount = #results,
+            nextOffset = 0,
+            nextCursor = nextCursor,
+            hasMore = hasMore,
+            count = #results
+        })
+    end)
+end
+
+local function fetchGifs(query, apiKey, offsetOrCursor, isShuffle, providerOrCallback, maybeCallback)
+    local provider, callback
+    if type(providerOrCallback) == "function" then
+        callback = providerOrCallback
+        provider = getProvider()
+    else
+        provider = normalizeProvider(providerOrCallback or getProvider())
+        callback = maybeCallback
+    end
+    if type(isShuffle) == "function" then
+        callback = isShuffle
+        isShuffle = false
+    elseif type(offsetOrCursor) == "function" then
+        callback = offsetOrCursor
+        offsetOrCursor = 0
+        isShuffle = false
+    end
+
+    local queryTrimmed = query and query:gsub("^%s+", ""):gsub("%s+$", "") or ""
+    if queryTrimmed == "" then
+        callback({}, nil, { totalCount = 0, nextOffset = 0, nextCursor = "", hasMore = false, count = 0 })
+        return
+    end
+
+    if provider == "klipy" then
+        fetchKlipy(queryTrimmed, apiKey, offsetOrCursor, isShuffle, callback)
+    else
+        fetchGiphy(queryTrimmed, apiKey, offsetOrCursor, isShuffle, callback)
+    end
 end
 
 local function buildHtml(initialConfig)
@@ -730,6 +909,12 @@ local function buildHtml(initialConfig)
     background: linear-gradient(135deg, rgba(99, 102, 241, 0.45) 0%, rgba(79, 70, 229, 0.65) 100%);
     color: #ffffff;
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+  }
+  .provider-toggle-btn {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    letter-spacing: 0.2px;
   }
 
   /* Viewport & View Panels */
@@ -1563,6 +1748,10 @@ local function buildHtml(initialConfig)
       <div id="spinner" class="spinner" style="display: none;"></div>
     </div>
     <div class="header-right">
+      <div class="view-toggle-group" id="provider-toggle" title="Fournisseur GIF (Giphy / Klipy)">
+        <button id="provider-btn-giphy" class="view-toggle-btn provider-toggle-btn active" type="button" data-provider="giphy">Giphy</button>
+        <button id="provider-btn-klipy" class="view-toggle-btn provider-toggle-btn" type="button" data-provider="klipy">Klipy</button>
+      </div>
       <div class="view-toggle-group">
         <button id="view-btn-gallery" class="view-toggle-btn active" title="Vue Galerie (⌘1)" type="button">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
@@ -1711,6 +1900,20 @@ local function buildHtml(initialConfig)
         </div>
       </div>
 
+      <!-- Setting 2b: Klipy API key -->
+      <div class="setting-card vertical">
+        <div class="setting-info">
+          <label for="cfg-klipy-apikey" class="setting-label">Clé API Klipy</label>
+          <div class="setting-desc">Enregistrée dans le Trousseau macOS (partner.klipy.com)</div>
+        </div>
+        <div class="api-key-box">
+          <input type="password" id="cfg-klipy-apikey" placeholder="Collez votre clé API Klipy..." autocomplete="off" spellcheck="false">
+          <button id="toggle-klipy-key-visibility" class="icon-btn" type="button" title="Afficher/Masquer la clé">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+          </button>
+        </div>
+      </div>
+
       <!-- Setting 3: Keyboard shortcut -->
       <div class="setting-card vertical">
         <div class="setting-info">
@@ -1763,11 +1966,14 @@ local function buildHtml(initialConfig)
 
   let activeConfig = window.__INITIAL_CONFIG__ || {
     consoleLogging: false,
+    provider: 'giphy',
     apiKey: '',
+    klipyApiKey: '',
     hotkey: { mods: ['cmd', 'shift'], key: 'g' },
     defaultView: 'gallery',
     allowNsfw: true
   };
+  let activeProvider = (activeConfig.provider === 'klipy') ? 'klipy' : 'giphy';
   let pendingHotkey = Object.assign({}, activeConfig.hotkey);
   let isRecordingHotkey = false;
 
@@ -2147,8 +2353,10 @@ local function buildHtml(initialConfig)
     if (galleryActions) galleryActions.style.display = 'none';
     window.webkit.messageHandlers.giphyBridge.postMessage({
       action: 'search',
+      provider: activeProvider,
       query: lastSearchedQuery,
       offset: nextApiOffset,
+      cursor: nextApiOffset,
       append: true,
       seq: searchSeq
     });
@@ -2179,12 +2387,13 @@ local function buildHtml(initialConfig)
 
     if (err) {
       hasMore = false;
+      const rateProvider = (meta && meta.provider) ? meta.provider : (activeProvider === 'klipy' ? 'Klipy' : 'Giphy');
       if (!isAppend) {
         results = [];
         lastSearchedQuery = '';
         welcomeState.style.display = 'none';
         emptyState.style.display = 'flex';
-        emptyMsg.textContent = (meta && meta.isRateLimit) ? 'Limite de requêtes Giphy atteinte (429)' : err;
+        emptyMsg.textContent = (meta && meta.isRateLimit) ? `Limite de requêtes ${rateProvider} atteinte (429)` : err;
         if (emptySub) {
           if (meta && meta.isRateLimit) {
             let retryHtml = '';
@@ -2198,7 +2407,7 @@ local function buildHtml(initialConfig)
               retryHtml += `<div>Réessayez dans <span id="rate-countdown" style="font-weight:600; color:var(--text-primary);">${retryNum}s</span>.</div>`;
             } else {
               const resetInfo = meta.nextHourTime ? `vers ${escapeHtml(meta.nextHourTime)} (~${meta.minutesUntilNextHour} min)` : 'd\'ici quelques minutes';
-              retryHtml += `<div>Giphy réinitialise généralement les quotas de ses clés gratuites (100 req/h) au début de chaque heure (${resetInfo}).</div>`;
+              retryHtml += `<div>${escapeHtml(rateProvider)} réinitialise généralement les quotas de ses clés gratuites au début de chaque heure (${resetInfo}).</div>`;
             }
             emptySub.innerHTML = retryHtml;
             emptySub.style.display = 'block';
@@ -2233,7 +2442,7 @@ local function buildHtml(initialConfig)
         if (meta && meta.isRateLimit) {
           const retryVal = (meta.retryAfter !== undefined && meta.retryAfter !== null) ? String(meta.retryAfter) : '';
           const resetInfo = meta.nextHourTime ? ` • Quota réinitialisé vers ${escapeHtml(meta.nextHourTime)} (~${meta.minutesUntilNextHour} min)` : '';
-          galleryEndMsg.innerHTML = `<div style="color: #f87171; font-weight: 500;">Limite de requêtes Giphy atteinte (429)</div><div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">En-tête serveur : <code>Retry-After: ${escapeHtml(retryVal || '0')}${(meta.retrySeconds !== null && meta.retrySeconds !== undefined) ? 's' : ''}</code>${resetInfo}</div>`;
+          galleryEndMsg.innerHTML = `<div style="color: #f87171; font-weight: 500;">Limite de requêtes ${escapeHtml(rateProvider)} atteinte (429)</div><div style="font-size: 11px; color: var(--text-muted); margin-top: 3px;">En-tête serveur : <code>Retry-After: ${escapeHtml(retryVal || '0')}${(meta.retrySeconds !== null && meta.retrySeconds !== undefined) ? 's' : ''}</code>${resetInfo}</div>`;
         } else {
           galleryEndMsg.innerHTML = '<span style="color: #f87171;">' + escapeHtml(err) + '</span>';
         }
@@ -2244,8 +2453,12 @@ local function buildHtml(initialConfig)
       return;
     }
 
-    const reportedNextOffset = (meta && typeof meta.nextOffset === 'number') ? meta.nextOffset : 0;
-    nextApiOffset = Math.max(nextApiOffset + 50, reportedNextOffset);
+    if (activeProvider === 'klipy') {
+      nextApiOffset = (meta && typeof meta.nextCursor === 'string') ? meta.nextCursor : '';
+    } else {
+      const reportedNextOffset = (meta && typeof meta.nextOffset === 'number') ? meta.nextOffset : 0;
+      nextApiOffset = Math.max((typeof nextApiOffset === 'number' ? nextApiOffset : 0) + 50, reportedNextOffset);
+    }
 
     if (meta && typeof meta.hasMore === 'boolean') {
       hasMore = meta.hasMore;
@@ -2376,7 +2589,7 @@ local function buildHtml(initialConfig)
     isLoadingMore = false;
     hasMore = true;
     searchSeq++;
-    nextApiOffset = 0;
+    nextApiOffset = (activeProvider === 'klipy') ? '' : 0;
     lastLoadMoreTime = 0;
     seenIds.clear();
     pendingCarouselAdvance = false;
@@ -2392,8 +2605,10 @@ local function buildHtml(initialConfig)
     }
     window.webkit.messageHandlers.giphyBridge.postMessage({
       action: 'search',
+      provider: activeProvider,
       query: q,
       offset: 0,
+      cursor: '',
       append: false,
       seq: searchSeq,
       shuffle: !!isShuffle
@@ -2984,11 +3199,44 @@ local function buildHtml(initialConfig)
     }
   }, true);
 
+  function applyProviderUI(provider) {
+    activeProvider = (provider === 'klipy') ? 'klipy' : 'giphy';
+    const giphyBtn = document.getElementById('provider-btn-giphy');
+    const klipyBtn = document.getElementById('provider-btn-klipy');
+    if (giphyBtn) giphyBtn.classList.toggle('active', activeProvider === 'giphy');
+    if (klipyBtn) klipyBtn.classList.toggle('active', activeProvider === 'klipy');
+    input.placeholder = (activeProvider === 'klipy') ? 'Rechercher sur Klipy...' : 'Rechercher sur Giphy...';
+  }
+
+  function setProvider(provider) {
+    const next = (provider === 'klipy') ? 'klipy' : 'giphy';
+    if (next === activeProvider) return;
+    applyProviderUI(next);
+    activeConfig.provider = next;
+    try {
+      window.webkit.messageHandlers.giphyBridge.postMessage({
+        action: 'setProvider',
+        provider: next
+      });
+    } catch(e) {}
+    if (input.value.trim()) {
+      doSearch(false);
+    }
+  }
+
+  const providerGiphyBtn = document.getElementById('provider-btn-giphy');
+  const providerKlipyBtn = document.getElementById('provider-btn-klipy');
+  if (providerGiphyBtn) providerGiphyBtn.addEventListener('click', () => setProvider('giphy'));
+  if (providerKlipyBtn) providerKlipyBtn.addEventListener('click', () => setProvider('klipy'));
+  applyProviderUI(activeProvider);
+
   function openSettings() {
     input.blur();
     document.getElementById('cfg-logging').checked = activeConfig.consoleLogging;
     document.getElementById('cfg-nsfw').checked = activeConfig.allowNsfw !== false;
     document.getElementById('cfg-apikey').value = activeConfig.apiKey || '';
+    const klipyInput = document.getElementById('cfg-klipy-apikey');
+    if (klipyInput) klipyInput.value = activeConfig.klipyApiKey || '';
     const defaultViewEl = document.getElementById('cfg-defaultview');
     if (defaultViewEl) {
       defaultViewEl.value = activeConfig.defaultView || 'gallery';
@@ -3027,21 +3275,28 @@ local function buildHtml(initialConfig)
   document.getElementById('close-settings-btn').addEventListener('click', closeSettings);
   document.getElementById('cancel-settings-btn').addEventListener('click', closeSettings);
 
-  const keyInput = document.getElementById('cfg-apikey');
-  const toggleKeyBtn = document.getElementById('toggle-key-visibility');
-  toggleKeyBtn.addEventListener('click', () => {
-    if (keyInput.type === 'password') {
-      keyInput.type = 'text';
-      toggleKeyBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
-    } else {
-      keyInput.type = 'password';
-      toggleKeyBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
-    }
-  });
+  function bindKeyVisibilityToggle(inputId, btnId) {
+    const inp = document.getElementById(inputId);
+    const btn = document.getElementById(btnId);
+    if (!inp || !btn) return;
+    btn.addEventListener('click', () => {
+      if (inp.type === 'password') {
+        inp.type = 'text';
+        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>`;
+      } else {
+        inp.type = 'password';
+        btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>`;
+      }
+    });
+  }
+  bindKeyVisibilityToggle('cfg-apikey', 'toggle-key-visibility');
+  bindKeyVisibilityToggle('cfg-klipy-apikey', 'toggle-klipy-key-visibility');
 
   document.getElementById('save-settings-btn').addEventListener('click', () => {
     const loggingChecked = document.getElementById('cfg-logging').checked;
     const apiKeyVal = document.getElementById('cfg-apikey').value.trim();
+    const klipyKeyEl = document.getElementById('cfg-klipy-apikey');
+    const klipyApiKeyVal = klipyKeyEl ? klipyKeyEl.value.trim() : '';
     const defaultViewEl = document.getElementById('cfg-defaultview');
     const defaultViewVal = defaultViewEl ? defaultViewEl.value : 'gallery';
 
@@ -3062,6 +3317,7 @@ local function buildHtml(initialConfig)
       config: {
         consoleLogging: loggingChecked,
         apiKey: apiKeyVal,
+        klipyApiKey: klipyApiKeyVal,
         hotkey: pendingHotkey,
         defaultView: defaultViewVal,
         allowNsfw: document.getElementById('cfg-nsfw').checked
@@ -3078,6 +3334,9 @@ local function buildHtml(initialConfig)
     if (newConfig) {
       const prevNsfw = activeConfig.allowNsfw !== false;
       activeConfig = newConfig;
+      if (newConfig.provider) {
+        applyProviderUI(newConfig.provider);
+      }
       if (newConfig.defaultView) {
         activeConfig.defaultView = newConfig.defaultView;
         const defaultViewEl = document.getElementById('cfg-defaultview');
@@ -3090,6 +3349,8 @@ local function buildHtml(initialConfig)
       document.getElementById('cfg-logging').checked = activeConfig.consoleLogging;
       document.getElementById('cfg-nsfw').checked = activeConfig.allowNsfw !== false;
       document.getElementById('cfg-apikey').value = activeConfig.apiKey || '';
+      const klipyInput = document.getElementById('cfg-klipy-apikey');
+      if (klipyInput) klipyInput.value = activeConfig.klipyApiKey || '';
       updateHotkeyUI();
       closeSettings();
       // Refresh current results so the new rating filter applies right away
@@ -3131,13 +3392,16 @@ function M.trigger()
     log("══════════════════════════════════════════════════════")
     log("─── Hotkey triggered (frontmost: " .. previousAppName .. ") ───")
 
-    local apiKey, keychainMs, isCached = getApiKey()
-    apiKey = apiKey or ""
-    logTiming("Keychain API key lookup", keychainMs, isCached and "cached in memory" or (apiKey ~= "" and "retrieved from Keychain" or "not found"))
+    local activeProvider = getProvider()
+    local giphyKey, keychainMs, isCached = getApiKey("giphy")
+    giphyKey = giphyKey or ""
+    local klipyKey = getApiKey("klipy") or ""
+    local apiKey = (activeProvider == "klipy") and klipyKey or giphyKey
+    logTiming("Keychain API key lookup", keychainMs, string.format("provider=%s, %s", activeProvider, isCached and "cached in memory" or (apiKey ~= "" and "retrieved from Keychain" or "not found")))
 
     local openSettings = (apiKey == "")
     if openSettings then
-        log("No API key found in Keychain, opening Settings panel")
+        log("No API key found in Keychain for " .. activeProvider .. ", opening Settings panel")
     end
 
     local tCloseStart = hs.timer.absoluteTime()
@@ -3188,10 +3452,18 @@ function M.trigger()
             end
 
             if cfg.apiKey and cfg.apiKey ~= "" then
-                local ok, keyDuration = setApiKey(cfg.apiKey)
-                apiKey = cfg.apiKey
-                logTiming("Keychain API key saved", keyDuration, ok and "success" or "failed")
+                local ok, keyDuration = setApiKey("giphy", cfg.apiKey)
+                giphyKey = cfg.apiKey
+                logTiming("Keychain Giphy API key saved", keyDuration, ok and "success" or "failed")
             end
+
+            if cfg.klipyApiKey and cfg.klipyApiKey ~= "" then
+                local ok, keyDuration = setApiKey("klipy", cfg.klipyApiKey)
+                klipyKey = cfg.klipyApiKey
+                logTiming("Keychain Klipy API key saved", keyDuration, ok and "success" or "failed")
+            end
+
+            apiKey = (activeProvider == "klipy") and klipyKey or giphyKey
 
             local hotkeySaved = false
             local hotkeyErrorMsg = nil
@@ -3236,7 +3508,9 @@ function M.trigger()
             if currentWebview then
                 local savedCfg = {
                     consoleLogging = isConsoleLogging(),
-                    apiKey = getApiKey() or "",
+                    provider = activeProvider,
+                    apiKey = getApiKey("giphy") or "",
+                    klipyApiKey = getApiKey("klipy") or "",
                     hotkey = getHotkeyConfig(),
                     defaultView = getDefaultViewMode(),
                     allowNsfw = isNsfwAllowed()
@@ -3245,6 +3519,14 @@ function M.trigger()
             end
             local totalSaveMs = (hs.timer.absoluteTime() - tSaveStart) / 1000000.0
             logTiming("Configuration save completed", totalSaveMs)
+        elseif action == "setProvider" then
+            activeProvider = normalizeProvider(body.provider)
+            hs.settings.set(SETTINGS_KEY_PROVIDER, activeProvider)
+            apiKey = (activeProvider == "klipy") and klipyKey or giphyKey
+            if currentWebview then
+                currentWebview:windowTitle(getProviderLabel(activeProvider))
+            end
+            log(string.format("Provider switched to: %s", activeProvider))
         elseif action == "setDefaultView" then
             local mode = body.mode
             if mode == "gallery" or mode == "carousel" then
@@ -3252,26 +3534,28 @@ function M.trigger()
                 log(string.format("Default view mode set to: %s", mode))
             end
         elseif action == "search" then
+            local reqProvider = normalizeProvider(body.provider or activeProvider)
+            local reqKey = (reqProvider == "klipy") and (getApiKey("klipy") or "") or (getApiKey("giphy") or "")
             local query = body.query or ""
             local seq = body.seq or 0
-            local offset = math.floor(tonumber(body.offset) or 0)
+            local offsetOrCursor = (reqProvider == "klipy") and (body.cursor or "") or math.floor(tonumber(body.offset) or 0)
             local isAppend = (body.append == true)
             local isShuffle = (body.shuffle == true)
             local tSearchDispatch = hs.timer.absoluteTime()
-            log(string.format("─── Search initiated: '%s' (seq=%d, offset=%d, append=%s, shuffle=%s) ───", query, seq, offset, tostring(isAppend), tostring(isShuffle)))
-            if not apiKey or apiKey == "" then
-                log("[WARN] No API key configured, displaying notice")
+            log(string.format("─── Search initiated (%s): '%s' (seq=%d, pos=%s, append=%s, shuffle=%s) ───", reqProvider, query, seq, tostring(offsetOrCursor), tostring(isAppend), tostring(isShuffle)))
+            if reqKey == "" then
+                log("[WARN] No API key configured for " .. reqProvider .. ", displaying notice")
                 if currentWebview then
                     currentWebview:evaluateJavaScript(string.format(
                         "window.onGiphyResults([], %s, %d, %s, {})",
-                        safeJsonEncode("Veuillez configurer votre clé API dans les paramètres ⚙️"),
+                        safeJsonEncode("Veuillez configurer votre clé API " .. getProviderLabel(reqProvider) .. " dans les paramètres ⚙️"),
                         seq,
                         tostring(isAppend)
                     ))
                 end
                 return
             end
-            fetchGifs(query, apiKey, offset, isShuffle, function(results, err, meta)
+            fetchGifs(query, reqKey, offsetOrCursor, isShuffle, reqProvider, function(results, err, meta)
                 local ok, evalErr = pcall(function()
                     if currentWebview then
                         local tInjectStart = hs.timer.absoluteTime()
@@ -3391,13 +3675,15 @@ function M.trigger()
 
     currentWebview = hs.webview.new(rect, { developerExtrasEnabled = false }, currentUCC)
     currentWebview:windowStyle({ "titled", "closable", "utility" })
-    currentWebview:windowTitle("Giphy")
+    currentWebview:windowTitle(getProviderLabel(activeProvider))
     currentWebview:allowGestures(true)
     currentWebview:allowTextEntry(true)
 
     local initialConfig = {
         consoleLogging = isConsoleLogging(),
-        apiKey = apiKey,
+        provider = activeProvider,
+        apiKey = giphyKey,
+        klipyApiKey = klipyKey,
         hotkey = getHotkeyConfig(),
         openSettings = openSettings,
         defaultView = getDefaultViewMode(),
@@ -3421,9 +3707,10 @@ end
 
 applyHotkey(getHotkeyConfig())
 
--- Preload API key in memory cache so the very first hotkey press is instantaneous
+-- Preload API keys in memory cache so the very first hotkey press is instantaneous
 hs.timer.doAfter(0.05, function()
-    getApiKey()
+    getApiKey("giphy")
+    getApiKey("klipy")
 end)
 
 M._fetchGifs = fetchGifs
